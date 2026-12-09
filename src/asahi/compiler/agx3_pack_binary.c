@@ -2592,11 +2592,26 @@ agx3_emit_texture_fetch(struct util_dynarray *emission,
 
       const unsigned plain_coords =
          (ms_2d || ms_array || array) ? 2 : coord_count;
-      /* The staging COPY carries one wait bit. A fetch whose operands come
-       * from several scoreboard slots repeats the first coordinate copy, one
-       * outstanding bit each; every repeat writes the same register from the
-       * same source, so the last leaves the right value. The source stays
-       * live until the final repeat. */
+      /* On M5, a fetch whose operands come from several scoreboard slots
+       * cannot spread those waits over repeated COPYs. Two COPYs with one
+       * wait each did not retire both slots on hardware, yet slot
+       * assignment counts both as waited, so a later reader of one of the
+       * loads skipped its own wait and read the register early. A COPY with
+       * a single wait does retire its slot. Keep one wait on the first COPY
+       * and retire the others on the grounded carrier first, as the sample
+       * path does. */
+      if (m5 && (staging_wait & (staging_wait - 1))) {
+         const uint16_t copy_wait = staging_wait & -staging_wait;
+         if (!agx3_retire_slots_noop(emission, enc,
+                                     staging_wait & ~copy_wait))
+            return false;
+         staging_wait = copy_wait;
+      }
+      /* The staging COPY carries one wait bit. On AGX3B, a fetch whose
+       * operands come from several scoreboard slots repeats the first
+       * coordinate copy, one outstanding bit each; every repeat writes the
+       * same register from the same source, so the last leaves the right
+       * value. The source stays live until the final repeat. */
       uint16_t pending_wait = staging_wait;
       for (unsigned i = 0; i < plain_coords; i++) {
        const unsigned reps =

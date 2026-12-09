@@ -6314,6 +6314,43 @@ TEST_F(AGX3PackBinary, TextureFetchRepeatedWaitKeepsCoordinateUntilFinalCopy)
              code.end());
 }
 
+/* An M5 vertex fetch whose x and y coordinates come from two loads still in
+ * flight needs two waits, but a staging COPY carries one. Repeating the x
+ * COPY once per slot did not retire both slots on J714s, although slot
+ * assignment counted both as waited. One wait stays on the x COPY and a
+ * carrier retires the other before it; each coordinate is staged once. */
+TEST_F(AGX3PackBinary, M5FetchRetiresExtraStagingWaitOnCarrier)
+{
+   const auto enc = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G17S;
+   agx_builder *b = builder(enc);
+   b->shader->stage = MESA_SHADER_VERTEX;
+
+   const agx_index base = agx_uniform(16, AGX_SIZE_64);
+   agx_device_load_to(b, agx_register(12, AGX_SIZE_32), base,
+                      agx_immediate(0), AGX_FORMAT_I32, 1, 0, false);
+   agx_device_load_to(b, agx_register(14, AGX_SIZE_32), base,
+                      agx_immediate(4), AGX_FORMAT_I32, 1, 0, false);
+
+   agx_index dest = agx_register(24, AGX_SIZE_32);
+   agx_index coord = agx_register(12, AGX_SIZE_32);
+   dest.channels_m1 = 3;
+   coord.channels_m1 = 1;
+   coord.discard = true;
+   agx_instr *I = agx_texture_sample_to(
+      b, dest, coord, agx_immediate(0), agx_immediate(0),
+      agx_uniform(20, AGX_SIZE_64), agx_immediate(0), agx_null(), AGX_DIM_2D,
+      AGX_LOD_MODE_LOD_MIN, 0, false, false, false, AGX_GATHER_NONE, false);
+   I->op = AGX_OPCODE_TEXTURE_LOAD;
+   I->mask = 15;
+   agx_stop(b);
+
+   const auto code = pack(b);
+   ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+   EXPECT_EQ(agx3_native_stats.staging_copies, 2u);
+   EXPECT_EQ(agx3_native_stats.wait_carriers, 1u);
+}
+
 TEST_F(AGX3PackBinary, G17GSaturatingAddsUseNativeSignednessAndSaturate)
 {
    /* agx_compile.c: usub_sat = abs(a) + neg(abs(b)), isub_sat = a + neg(b),
